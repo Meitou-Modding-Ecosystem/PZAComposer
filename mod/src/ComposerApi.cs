@@ -4,13 +4,15 @@ using System.Globalization;
 namespace PZA.Composer.Meitou;
 
 /// <summary>
-/// PZA's Composer for other Meitou mods (version 1). It is a public static class read by reflection
+/// PZA's Composer for other Meitou mods (version 2). It is a public static class read by reflection
 /// (<c>Type.GetType("PZA.Composer.Meitou.ComposerApi, PZAComposer.Meitou")</c>), so no mod depends on the Composer. It works the same way as
 /// other mods' public APIs (The Wasteland Remembers' <c>WastelandApi</c>).
 /// <list type="bullet">
 /// <item>Plain types only: strings, numbers, bools, and string-keyed dictionaries.</item>
 /// <item>Nothing throws.</item>
-/// <item>Times are game hours (<c>World.GameHours</c>).</item>
+/// <item>Times are game hours (<c>World.GameHours</c>). A mod with a clock of its own may give all of a beat's hours and <c>now</c> in it
+/// (since 0.2.3): the game's hour decides, and <c>RetryAt</c> comes back in that mod's hours. <c>Tension</c>, <c>Phase</c>, <c>NextQuiet</c>
+/// and <c>Summary</c> always take game hours.</item>
 /// <item>Call it from your own system's serial steps (<c>Inputs</c>, <c>Schedule</c>, <c>SlowWorld</c>).</item>
 /// <item><see cref="Version"/> only grows: nothing is removed or changes meaning.</item>
 /// </list>
@@ -22,7 +24,7 @@ namespace PZA.Composer.Meitou;
 /// </summary>
 public static class ComposerApi
 {
-    public const int Version = 1;
+    public const int Version = 2;   // 2 (0.2.1): ProposeAt with a place, and Place in Shown
 
     static readonly object s_lock = new();
     static ComposerSystem? s_system;
@@ -87,13 +89,27 @@ public static class ComposerApi
     /// <param name="closeness">0 (about two days' walk away) to 1 (at the player).</param>
     /// <param name="ties">How many of the player's ties it touches (their town, a faction's regard, people they know).</param>
     /// <param name="reason">Why it happens (a reason key).</param>
-    /// <param name="now">The game hour now.</param>
+    /// <param name="now">The hour now, on the same clock as the window (the game's, or your own).</param>
     public static IReadOnlyDictionary<string, object> Propose(string source, string id, string kind, string arc, double intensity, bool hostile,
-        double earliest, double latest, double durationHours, double closeness, int ties, string reason, double now)
+        double earliest, double latest, double durationHours, double closeness, int ties, string reason, double now) =>
+        ProposeAt(source, id, kind, arc, intensity, hostile, earliest, latest, durationHours, closeness, ties, reason, "", now);
+
+    /// <summary>The longest place kept; a longer one is cut to this many characters.</summary>
+    public const int MaxPlace = 120;
+
+    /// <summary>
+    /// <see cref="Propose"/> with where it happens (version 2): <paramref name="place"/> is a town's name or a node key
+    /// (<c>town:&lt;InstanceId&gt;</c>), empty for nowhere in particular. Pacing is the same either way; the place is passed on in
+    /// <see cref="Shown"/>'s <c>Place</c>, so mods that carry news locally know which towns hear it. Cut to <see cref="MaxPlace"/> characters.
+    /// </summary>
+    public static IReadOnlyDictionary<string, object> ProposeAt(string source, string id, string kind, string arc, double intensity, bool hostile,
+        double earliest, double latest, double durationHours, double closeness, int ties, string reason, string place, double now)
     {
         try
         {
-            var beat = new Beat(id ?? "", source ?? "", kind ?? "", arc ?? "", intensity, hostile, earliest, latest, durationHours, closeness, ties, reason ?? "");
+            string where = (place ?? "").Trim();
+            if (where.Length > MaxPlace) where = where[..MaxPlace];
+            var beat = new Beat(id ?? "", source ?? "", kind ?? "", arc ?? "", intensity, hostile, earliest, latest, durationHours, closeness, ties, reason ?? "", where);
             Verdict? v;
             lock (s_lock) v = s_system?.On == true ? s_system.Propose(beat, now) : null;
             v ??= Verdict.Go("no Composer in this world");
@@ -105,12 +121,15 @@ public static class ComposerApi
         }
     }
 
-    /// <summary>Your beat ended early (a siege broken, a hunt over). False when the Composer did not have it.</summary>
+    /// <summary>
+    /// Your beat ended early (a siege broken, a hunt over): from this moment, whatever <paramref name="now"/> says. Call it for a beat that is
+    /// still waiting too, when you will not ask for it again. False when the Composer was not showing it.
+    /// </summary>
     public static bool Ended(string source, string id, double now)
     {
         try
         {
-            lock (s_lock) return s_system?.On == true && s_system.End(source ?? "", id ?? "", now);
+            lock (s_lock) return s_system?.On == true && s_system.End(source ?? "", id ?? "");
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -120,7 +139,7 @@ public static class ComposerApi
 
     /// <summary>
     /// The beats shown after <paramref name="sinceSeq"/>, oldest first (the last 300 at most). Each row has <c>Seq</c> (long), <c>Hours</c>,
-    /// <c>Source</c>, <c>Id</c>, <c>Kind</c>, <c>Arc</c>, <c>Intensity</c>, <c>Peak</c> (bool), <c>Phase</c>, <c>Reason</c>. A crier, a kill cam
+    /// <c>Source</c>, <c>Id</c>, <c>Kind</c>, <c>Arc</c>, <c>Intensity</c>, <c>Peak</c> (bool), <c>Phase</c>, <c>Reason</c>, <c>Place</c> (since version 2; empty when the proposer gave none). A crier, a kill cam
     /// or a chronicle can follow the story with it. Keep the last Seq you saw, and start from 0 when <see cref="Generation"/> changes.
     /// </summary>
     public static IReadOnlyList<IReadOnlyDictionary<string, object>> Shown(long sinceSeq = 0)

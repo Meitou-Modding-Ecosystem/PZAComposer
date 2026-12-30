@@ -8,20 +8,26 @@ namespace PZA.Composer.Meitou;
 /// The Composer's world system, one per game world (each new game and load builds it afresh).
 /// <list type="bullet">
 /// <item>It holds the core (<see cref="Composer"/>) and keeps it in the save.</item>
-/// <item>It moves it on the game's clock.</item>
+/// <item>It moves it on the game's clock, whatever clock a proposing mod keeps (<see cref="CallerClock"/>).</item>
 /// <item>It applies the drama setting.</item>
-/// <item>It writes every decision to the log: a go and a no always; a wait the first time for each beat; a summary once a game day.</item>
+/// <item>It writes every decision to the log: a go and a no always; a wait the first time for each beat; a summary once a game day,
+/// with the waiting beats no mod came back for.</item>
 /// </list>
 /// The curve starts at the world's first game hour the Composer sees, so a new game opens with a build-up.
 /// </summary>
 public sealed class ComposerSystem : ITickSystem, IModSaveData, IStateHashed
 {
-    public const int MaxShown = 300;
+    public const int MaxShown = 300, MaxWaiting = 1000;
 
     readonly ComposerSettings _settings;
     readonly Action<string> _log;
     readonly List<Dictionary<string, object>> _shown = [];
     readonly HashSet<string> _waitSaid = new(StringComparer.Ordinal);
+    readonly HashSet<string> _clockSaid = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (string Source, double Latest, double RetryAt)> _waiting = new(StringComparer.Ordinal);
+    /// <summary>Weak: ComposerApi keeps the last world's system, and must not keep that whole world in memory after the player left it.</summary>
+    readonly WeakReference<World> _world = new(null!);
+    readonly ChronicleLink _chronicle = new();
     long _seq;
     byte[]? _pending;
     int _summaryDay = -1;
@@ -41,15 +47,19 @@ public sealed class ComposerSystem : ITickSystem, IModSaveData, IStateHashed
 
     public DramaSettings Settings => Core?.Settings ?? DramaSettings.For(_settings.DramaSetting);
 
+    /// <summary>First in every tick, before any mod's SlowWorld: the world whose hour every answer is given at.</summary>
+    public void Inputs(World world, IReadOnlyList<SimCommand> commands) => _world.SetTarget(world);
+
     public void SlowWorld(World world)
     {
+        _world.SetTarget(world);
         if (!On) return;
         double now = world.GameHours;
         var c = Ensure(now);
         _now = now;
         if (c.Settings.Drama != _settings.DramaSetting)
         {
-            c.SetDrama(DramaSettings.For(_settings.DramaSetting));
+            c.SetDrama(DramaSettings.For(_settings.DramaSetting), now);
             _log($"drama set to {_settings.Drama}: the curve goes on from where it is");
         }
 
@@ -57,10 +67,23 @@ public sealed class ComposerSystem : ITickSystem, IModSaveData, IStateHashed
         int day = (int)Math.Floor(now / 24);
         if (day != _summaryDay)
         {
-            if (_summaryDay >= 0) _log($"day {day}: {c.Summary(now)}");
+            if (_summaryDay >= 0) _log($"day {day}: {c.Summary(now)}{Lapsed(now)}");
             _summaryDay = day;
             _waitSaid.Clear();
         }
+    }
+
+    /// <summary>
+    /// The beats told to wait whose window closed without their mod asking again: a mod that asks only once never gets them shown. One whose
+    /// next hour to ask came less than an hour before the window's end, or after it, had no chance: it is not counted (0.2.4).
+    /// </summary>
+    string Lapsed(double now)
+    {
+        var gone = _waiting.Where(w => w.Value.Latest < now).ToList();
+        foreach (var w in gone) _waiting.Remove(w.Key);
+        gone.RemoveAll(w => w.Value.RetryAt + 1 > w.Value.Latest);
+        return gone.Count == 0 ? "" : "; waited and never asked for again: "
+            + string.Join(", ", gone.GroupBy(w => w.Value.Source, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key} {g.Count()}"));
     }
 
     Composer Ensure(double now)
@@ -72,7 +95,7 @@ public sealed class ComposerSystem : ITickSystem, IModSaveData, IStateHashed
             try
             {
                 c.Read(new MemoryStream(_pending));
-                c.SetDrama(DramaSettings.For(_settings.DramaSetting));     // the player's setting wins over the saved one
+                c.SetDrama(DramaSettings.For(_settings.DramaSetting), now);     // the player's setting wins over the saved one
                 _log($"loaded: {c.Summary(now)}");
             }
             catch (InvalidDataException e)
@@ -89,19 +112,30 @@ public sealed class ComposerSystem : ITickSystem, IModSaveData, IStateHashed
         return c;
     }
 
-    internal Verdict Propose(Beat beat, double now)
+    /// <summary>Decides at the game's hour. <paramref name="theirs"/> is the caller's own "now", which only says how to read its other hours.</summary>
+    internal Verdict Propose(Beat asked, double theirs)
     {
+        if (!_world.TryGetTarget(out var world)) return Verdict.Wait("the world is still starting", theirs);
+        double now = world.GameHours, offset = CallerClock.Offset(now, theirs);
+        if (offset != 0 && _clockSaid.Add(asked.Source))
+            _log($"{asked.Source} keeps its own clock (hour {ComposerApi.F(theirs)} at game hour {ComposerApi.F(now)}): its hours are read as game hours");
+        var beat = CallerClock.ToGame(asked, offset);
         var c = Ensure(now);
         var v = c.Propose(beat, now);
+        string key = beat.Source + "/" + beat.Id;
+        if (v.Answer != Answer.Wait) _waiting.Remove(key);
+        else if (_waiting.Count < MaxWaiting || _waiting.ContainsKey(key)) _waiting[key] = (beat.Source, beat.Latest, v.RetryAt);
         string who = $"{beat.Source}/{beat.Id} ({beat.Kind}, arc {beat.Arc}, {ComposerApi.F(beat.Intensity)})";
         switch (v.Answer)
         {
             case Answer.Go:
+                bool peak = c.IsPeak(beat);
+                string callback = _chronicle.OnBeatShown(beat, now, peak);
                 _shown.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["Seq"] = ++_seq, ["Hours"] = now, ["Source"] = beat.Source, ["Id"] = beat.Id, ["Kind"] = beat.Kind, ["Arc"] = beat.Arc,
-                    ["Intensity"] = beat.Intensity, ["Peak"] = c.IsPeak(beat), ["Phase"] = c.Phase(now).Phase.ToString().ToLowerInvariant(),
-                    ["Reason"] = beat.Reason,
+                    ["Intensity"] = beat.Intensity, ["Peak"] = peak, ["Phase"] = c.Phase(now).Phase.ToString().ToLowerInvariant(),
+                    ["Reason"] = beat.Reason, ["Place"] = beat.Place, ["Callback"] = callback,
                 });
                 if (_shown.Count > MaxShown) _shown.RemoveAt(0);
                 _waitSaid.Remove(beat.Source + "/" + beat.Id);
@@ -111,17 +145,18 @@ public sealed class ComposerSystem : ITickSystem, IModSaveData, IStateHashed
                 _log($"no: {who}: {v.Why}");
                 break;
             default:
-                if (_waitSaid.Add(beat.Source + "/" + beat.Id)) _log($"wait: {who}: {v.Why} (until {ComposerApi.F(v.RetryAt)})");
+                if (_waitSaid.Add(beat.Source + "/" + beat.Id)) _log($"wait: {who}: {v.Why} (now {ComposerApi.F(now)}, ask again at {ComposerApi.F(v.RetryAt)})");
                 break;
         }
 
-        return v;
+        return CallerClock.ToCaller(v, offset);
     }
 
-    internal bool End(string source, string id, double now)
+    internal bool End(string source, string id)
     {
+        _waiting.Remove(source + "/" + id);
         if (Core is not { } c || !c.ActiveBeats.Any(b => b.Source == source && b.Id == id)) return false;
-        c.Ended(source, id, now);
+        c.Ended(source, id, _world.TryGetTarget(out var world) ? world.GameHours : double.NaN);
         _log($"ended: {source}/{id}");
         return true;
     }

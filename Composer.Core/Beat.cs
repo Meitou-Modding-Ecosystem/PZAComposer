@@ -17,8 +17,10 @@ namespace PZA.Composer;
 /// <param name="Closeness">0 (beyond about two days' walk) to 1 (at the player's town).</param>
 /// <param name="Ties">How many of the player's ties it touches (their outpost, a faction's regard, people they know, their rival).</param>
 /// <param name="Reason">Why it happens (a reason key the chronicle can name).</param>
+/// <param name="Place">Where it happens: a town's name or a node key (<c>town:&lt;InstanceId&gt;</c>), or empty for nowhere in particular.
+/// Pacing never reads it; it is passed on to <c>Shown</c> so local news (criers, bar talk) knows which towns carry the story.</param>
 public sealed record Beat(string Id, string Source, string Kind, string Arc, double Intensity, bool Hostile, double Earliest, double Latest,
-    double DurationHours, double Closeness, int Ties, string Reason);
+    double DurationHours, double Closeness, int Ties, string Reason, string Place = "");
 
 /// <summary>The Composer's answer to a proposal.</summary>
 public enum Answer { Go, Wait, No }

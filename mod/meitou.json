@@ -1,6 +1,6 @@
 {
   "id": "pza.composer",
-  "version": "0.2.0",
+  "version": "0.2.4",
   "apiVersion": 2,
   "assemblies": ["PZAComposer.Meitou.dll"],
   "entry": "PZA.Composer.Meitou.ComposerMod",

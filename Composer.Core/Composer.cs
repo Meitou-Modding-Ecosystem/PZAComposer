@@ -40,16 +40,48 @@ public sealed class Composer(DramaSettings settings, double origin = 0)
 
     public IReadOnlyList<Beat> ActiveBeats => [.. _active.Select(a => a.Beat)];
 
-    /// <summary>Changes the drama setting (the Mods page) without restarting the curve.</summary>
-    public void SetDrama(DramaSettings s) => Settings = s;
+    /// <summary>
+    /// Changes the drama setting (the Mods page) at <paramref name="now"/>. The curve goes on from where it is: the same phase, the same way
+    /// through it and the same cycle, so only the lengths still to come change (docs/maths.md "Whose clock", K3).
+    /// </summary>
+    public void SetDrama(DramaSettings s, double now)
+    {
+        if (s != Settings && double.IsFinite(now))
+        {
+            var (ph, _, cycle) = Phase(now);
+            double into = (Math.Max(now, Origin) - PhaseStart(ph, cycle)) / PhaseHours(Settings, ph);
+            Settings = s;
+            Origin = 0;
+            Origin = now - (PhaseStart(ph, cycle) + Math.Clamp(into, 0, 1) * PhaseHours(s, ph));
+        }
+
+        Settings = s;
+    }
+
+    static double PhaseHours(DramaSettings s, CurvePhase ph) => 24 * ph switch
+    {
+        CurvePhase.Build => s.BuildDays - s.PeakDays,
+        CurvePhase.Peak => s.PeakDays,
+        _ => s.ReliefDays,
+    };
+
+    double PhaseStart(CurvePhase ph, long cycle) => Origin + cycle * Settings.CycleHours + 24 * ph switch
+    {
+        CurvePhase.Build => 0,
+        CurvePhase.Peak => Settings.BuildDays - Settings.PeakDays,
+        _ => Settings.BuildDays,
+    };
 
     // ------------------------------------------------------------------ the curve
 
-    /// <summary>Where the curve stands at <paramref name="now"/>: the phase, how far through the build-up's ramp (0 to 1), and the cycle number.</summary>
+    /// <summary>
+    /// Where the curve stands at <paramref name="now"/>: the phase, how far through the build-up's ramp (0 to 1), and the cycle number. Before
+    /// <see cref="Origin"/> it has not begun: the start of the first build-up (until 0.2.2 this read as a relief that ended at the origin).
+    /// </summary>
     public (CurvePhase Phase, double Frac, long Cycle) Phase(double now)
     {
         var s = Settings;
-        double x = now - Origin;
+        double x = Math.Max(0, now - Origin);
         long cycle = (long)Math.Floor(x / s.CycleHours);
         double inCycle = x - cycle * s.CycleHours;
         double rampHours = (s.BuildDays - s.PeakDays) * 24;
@@ -82,9 +114,24 @@ public sealed class Composer(DramaSettings settings, double origin = 0)
 
     public bool IsPeak(Beat b) => b.Intensity >= Settings.PeakAt;
 
-    /// <summary>Drops the beats whose time is over.</summary>
+    double _last = double.NaN;
+
+    /// <summary>
+    /// Drops the beats whose time is over. A clock that was put back takes the whole curve back with it, so every elapsed time stays as it was
+    /// (docs/maths.md "Whose clock", K4); without that a big jump back would hold the curve still until the old hour came round again.
+    /// </summary>
     public void Step(double now)
     {
+        if (now < _last)
+        {
+            double back = _last - now;
+            Origin -= back;
+            for (int i = 0; i < _active.Count; i++) _active[i] = _active[i] with { Start = _active[i].Start - back };
+            foreach (var d in new[] { _kindShown, _arcShown })
+                foreach (string key in d.Keys.ToList()) d[key] -= back;
+        }
+
+        if (double.IsFinite(now)) _last = now;
         for (int i = _active.Count - 1; i >= 0; i--)
         {
             var a = _active[i];
@@ -203,7 +250,7 @@ public sealed class Composer(DramaSettings settings, double origin = 0)
     // ------------------------------------------------------------------ save
 
     const uint Magic = 0x504D_4F43;   // "COMP"
-    const int Version = 1;
+    const int Version = 2;   // 2 (0.2.1): each active beat's Place after its Reason; 1 is still read (Place empty)
     const int MaxSaved = 10000;
 
     public void Write(Stream stream)
@@ -218,7 +265,7 @@ public sealed class Composer(DramaSettings settings, double origin = 0)
         foreach (var a in _active)
         {
             var b = a.Beat;
-            foreach (string x in (string[])[b.Id, b.Source, b.Kind, b.Arc, b.Reason]) w.Write(x);
+            foreach (string x in (string[])[b.Id, b.Source, b.Kind, b.Arc, b.Reason, b.Place]) w.Write(x);
             foreach (double x in (double[])[b.Intensity, b.Earliest, b.Latest, b.DurationHours, b.Closeness, a.Start]) w.Write(x);
             w.Write(b.Hostile);
             w.Write(b.Ties);
@@ -240,7 +287,7 @@ public sealed class Composer(DramaSettings settings, double origin = 0)
             using var r = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
             if (r.ReadUInt32() != Magic) throw new InvalidDataException("not a Composer section");
             int v = r.ReadInt32();
-            if (v != Version) throw new InvalidDataException($"Composer section version {v}");
+            if (v is not (1 or Version)) throw new InvalidDataException($"Composer section version {v}");
             int drama = r.ReadInt32();
             if (!Enum.IsDefined((Drama)drama)) throw new InvalidDataException($"bad drama {drama}");
             double origin = Fin(r);
@@ -250,10 +297,11 @@ public sealed class Composer(DramaSettings settings, double origin = 0)
             for (int i = 0; i < n; i++)
             {
                 string id = r.ReadString(), source = r.ReadString(), kind = r.ReadString(), arc = r.ReadString(), reason = r.ReadString();
+                string place = v >= 2 ? r.ReadString() : "";
                 double intensity = Fin(r), earliest = Fin(r), latest = Fin(r), duration = Fin(r), closeness = Fin(r), start = Fin(r);
                 bool hostile = r.ReadBoolean();
                 int ties = r.ReadInt32();
-                active.Add(new Active(new Beat(id, source, kind, arc, intensity, hostile, earliest, latest, duration, closeness, ties, reason), start));
+                active.Add(new Active(new Beat(id, source, kind, arc, intensity, hostile, earliest, latest, duration, closeness, ties, reason, place), start));
             }
 
             var maps = new List<Dictionary<string, double>>();
@@ -268,6 +316,7 @@ public sealed class Composer(DramaSettings settings, double origin = 0)
             // everything parsed: now the state changes
             Settings = DramaSettings.For((Drama)drama);
             Origin = origin;
+            _last = double.NaN;
             _peakCycle = peakCycle;
             _active.Clear();
             _active.AddRange(active);
